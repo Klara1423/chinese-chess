@@ -49,6 +49,22 @@ class Board {
         hash = Zobrist.compute(this)
     }
 
+    /** 装载一个手摆局面（教学课用）：整盘覆盖，重算将帅位置和哈希 */
+    fun load(cellsIn: IntArray, side: Int) {
+        cells.fill(0)
+        val n = minOf(cellsIn.size, BOARD_SIZE)
+        for (i in 0 until n) cells[i] = cellsIn[i]
+        sideToMove = if (side == Side.BLACK) Side.BLACK else Side.RED
+        redKingSq = -1
+        blackKingSq = -1
+        for (sq in 0 until BOARD_SIZE) {
+            val p = cells[sq]
+            if (kindOf(p) != Kind.KING) continue
+            if (sideOf(p) == Side.RED) redKingSq = sq else blackKingSq = sq
+        }
+        hash = Zobrist.compute(this)
+    }
+
     fun copy(): Board {
         val b = Board()
         cells.copyInto(b.cells)

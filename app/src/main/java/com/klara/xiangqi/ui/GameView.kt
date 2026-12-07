@@ -22,6 +22,8 @@ import com.klara.xiangqi.game.Board
 import com.klara.xiangqi.game.Difficulty
 import com.klara.xiangqi.game.Game
 import com.klara.xiangqi.game.Kind
+import com.klara.xiangqi.game.Lesson
+import com.klara.xiangqi.game.Lessons
 import com.klara.xiangqi.game.MoveGen
 import com.klara.xiangqi.game.MoveNamer
 import com.klara.xiangqi.game.Side
@@ -41,7 +43,7 @@ import kotlin.math.sqrt
  */
 class GameView(context: Context) : View(context) {
 
-    private enum class Screen { MENU, GAME }
+    private enum class Screen { MENU, GAME, LESSONS }
     private enum class Mode { AI, PVP }
 
     // ---------- 状态 ----------
@@ -177,6 +179,28 @@ class GameView(context: Context) : View(context) {
     private var setupLeft = 0f
     private var setupTop = 0f
 
+    // ---------- 教学 ----------
+    private val menuLessonRect = RectF()
+    private val lessonRects = Array(Lessons.all.size) { RectF() }
+    private val lessonAgainRect = RectF()
+    private val lessonNextRect = RectF()
+    private val lessonBackRect = RectF()
+    /** 当前在上的课（null = 不是教学） */
+    private var lesson: Lesson? = null
+    private var lessonIndex = -1
+    /** 下一步的序号 */
+    private var lessonStep = 0
+    /** 这一课走完了，正在显示完成卡片 */
+    private var lessonDone = false
+    /** 走对了、正在等电脑应手 / 推进下一步，期间不收输入 */
+    private var lessonBusy = false
+    /** 信息面板里的整段文字：开场白 / 讲评 / 走错提醒 */
+    private var lessonLine = ""
+    private var lessonLineWrong = false
+    private var lessonLineWrongUntil = 0L
+    /** 已通关的课（bit mask），只存在本机 */
+    private var lessonMask = 0
+
     /** 「退出对局？」二次确认是否打开 */
     private var confirmExit = false
 
@@ -194,6 +218,7 @@ class GameView(context: Context) : View(context) {
         difficulty = Difficulty.fromName(prefs.getString("difficulty", null))
         hasPvpSave = !prefs.getString(SAVE_KEY, null).isNullOrEmpty()
         pvpSavePly = prefs.getInt(SAVE_PLY_KEY, 0)
+        lessonMask = prefs.getInt(LESSON_MASK_KEY, 0)
         setLayerType(LAYER_TYPE_HARDWARE, null)
     }
 
@@ -327,12 +352,12 @@ class GameView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 downX = x
                 downY = y
-                if (screen == Screen.MENU) return true
+                if (screen == Screen.MENU || screen == Screen.LESSONS) return true
                 if (confirmExit) return true
                 if (game.reviewing) return true
                 if (logVisible) return true
                 if (game.finished) return true
-                if (thinking) return true
+                if (thinking || lessonBusy) return true
                 val sq = squareAt(x, y, 0.62f)
                 if (sq >= 0 && canPick(sq)) {
                     selected = sq
@@ -374,6 +399,10 @@ class GameView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 if (screen == Screen.MENU) {
                     if (setupVisible) handleSetupTap(x, y) else handleMenuTap(x, y)
+                    return true
+                }
+                if (screen == Screen.LESSONS) {
+                    handleLessonListTap(x, y)
                     return true
                 }
                 if (confirmExit) {
@@ -424,7 +453,11 @@ class GameView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
-                if (mode == Mode.AI && hintRect.contains(x, y)) {
+                if (lesson != null && lessonDone) {
+                    handleLessonDoneTap(x, y)
+                    return true
+                }
+                if (mode == Mode.AI && hintRect.contains(x, y) && lesson == null) {
                     startHint()
                     return true
                 }
@@ -436,7 +469,7 @@ class GameView(context: Context) : View(context) {
                     }
                     return true
                 }
-                if (game.finished) {
+                if (game.finished && lesson == null) {
                     when {
                         againRect.contains(x, y) -> startNewGame(mode)
                         reviewRect.contains(x, y) -> enterReview()
@@ -445,7 +478,7 @@ class GameView(context: Context) : View(context) {
                     }
                     return true
                 }
-                if (thinking) return true
+                if (thinking || lessonBusy) return true
 
                 if (pressing) {
                     val snap = dragSnapSq
@@ -468,14 +501,14 @@ class GameView(context: Context) : View(context) {
                 }
 
                 if (backRect.contains(x, y)) {
-                    requestExitGame()
+                    if (lesson != null) goLessons() else requestExitGame()
                     return true
                 }
                 if (restartRect.contains(x, y)) {
-                    startNewGame(mode)
+                    if (lesson != null) startLesson(lessonIndex) else startNewGame(mode)
                     return true
                 }
-                if (undoRect.contains(x, y)) {
+                if (undoRect.contains(x, y) && lesson == null) {
                     undo()
                     return true
                 }
@@ -524,6 +557,8 @@ class GameView(context: Context) : View(context) {
         } else if (menuPvpRect.contains(x, y)) {
             // 有存档就直接接着上次的走（设置只在新开一局时出现）；没有才开设置卡片
             if (!resumePvpGame()) openSetup(Mode.PVP)
+        } else if (menuLessonRect.contains(x, y)) {
+            goLessons()
         } else {
             Difficulty.entries.forEachIndexed { i, d ->
                 if (diffRects[i].contains(x, y)) {
@@ -654,8 +689,15 @@ class GameView(context: Context) : View(context) {
                 invalidate()
                 true
             }
+            screen == Screen.LESSONS -> {
+                goMenu()
+                true
+            }
             screen == Screen.GAME -> {
-                if (game.reviewing) {
+                if (lesson != null) {
+                    // 教学课不算正式对局，返回直接回课程列表
+                    goLessons()
+                } else if (game.reviewing) {
                     // 复盘时返回键先回到结算卡片，不直接丢下这局
                     exitReview()
                 } else if (confirmExit) {
@@ -693,6 +735,10 @@ class GameView(context: Context) : View(context) {
         hintThinking = false
         hintMove = -1
         hintName = ""
+        lesson = null
+        lessonIndex = -1
+        lessonDone = false
+        lessonBusy = false
         logVisible = false
         confirmExit = false
         setupVisible = false
@@ -703,6 +749,149 @@ class GameView(context: Context) : View(context) {
         dragging = false
         pressing = false
         animating = false
+        invalidate()
+    }
+
+    // ============================================================
+    // 教学课
+    // ============================================================
+
+    /** 打开课程列表 */
+    private fun goLessons() {
+        generation++
+        lesson = null
+        lessonIndex = -1
+        lessonDone = false
+        lessonBusy = false
+        thinking = false
+        hintThinking = false
+        hintMove = -1
+        hintName = ""
+        confirmExit = false
+        // 课程不算正式对局，双人存档原样保留
+        screen = Screen.LESSONS
+        selected = -1
+        targets = IntArray(0)
+        dragging = false
+        pressing = false
+        animating = false
+        invalidate()
+    }
+
+    private fun startLesson(index: Int) {
+        val l = Lessons.all.getOrNull(index) ?: return
+        generation++
+        lessonIndex = index
+        lesson = l
+        lessonStep = 0
+        lessonDone = false
+        lessonBusy = false
+        lessonLine = l.intro
+        lessonLineWrong = false
+        mode = Mode.AI
+        humanSide = Side.RED
+        // 手摆局面：loadPosition 会把棋规状态（将帅位置 / 哈希 / 步数）全部重算
+        game.loadPosition(l.cells.copyOf())
+        selected = -1
+        targets = IntArray(0)
+        dragging = false
+        pressing = false
+        thinking = false
+        hintThinking = false
+        hintMove = -1
+        hintName = ""
+        logVisible = false
+        confirmExit = false
+        animating = false
+        animStartAt = 0L
+        finishedAt = 0L
+        notice = ""
+        screen = Screen.GAME
+        updateGeometry()
+        haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+        invalidate()
+    }
+
+    private fun handleLessonListTap(x: Float, y: Float) {
+        if (backRect.contains(x, y)) {
+            goMenu()
+            return
+        }
+        for (i in Lessons.all.indices) {
+            if (lessonRects[i].contains(x, y)) {
+                startLesson(i)
+                return
+            }
+        }
+    }
+
+    private fun handleLessonDoneTap(x: Float, y: Float) {
+        when {
+            lessonAgainRect.contains(x, y) -> startLesson(lessonIndex)
+            lessonNextRect.contains(x, y) && lessonIndex + 1 < Lessons.all.size ->
+                startLesson(lessonIndex + 1)
+            lessonBackRect.contains(x, y) -> goLessons()
+        }
+    }
+
+    private fun markLessonDone(index: Int) {
+        if (index !in Lessons.all.indices) return
+        val bit = 1 shl index
+        if (lessonMask and bit != 0) return
+        lessonMask = lessonMask or bit
+        prefs.edit().putInt(LESSON_MASK_KEY, lessonMask).apply()
+    }
+
+    /** 教学课里玩家落子：先判对错，对了才真的走，再按谱应一手、推进下一步 */
+    private fun applyLessonMove(from: Int, to: Int) {
+        val l = lesson ?: return
+        if (lessonBusy || lessonDone) return
+        val step = l.steps.getOrNull(lessonStep) ?: return
+
+        if (!l.accepts(step, game.board, from, to)) {
+            // 走错不落子，只把提醒写进面板和状态栏
+            lessonLine = step.wrong
+            lessonLineWrong = true
+            lessonLineWrongUntil = SystemClock.uptimeMillis() + 3200L
+            haptic(HapticFeedbackConstants.LONG_PRESS)
+            selected = -1
+            targets = IntArray(0)
+            invalidate()
+            return
+        }
+
+        if (!game.play(from, to)) return
+        selected = -1
+        targets = IntArray(0)
+        hintMove = -1
+        hintName = ""
+        startAnimation(from, to)
+        haptic(HapticFeedbackConstants.VIRTUAL_KEY)
+        lessonLine = step.tip
+        lessonLineWrong = false
+        lessonBusy = true
+
+        val gen = generation
+        postDelayed({
+            if (gen != generation) return@postDelayed
+            val cur = lesson ?: return@postDelayed
+            if (step.reply != 0) {
+                val rf = MoveGen.fromOf(step.reply)
+                val rt = MoveGen.toOf(step.reply)
+                if (game.play(rf, rt)) {
+                    startAnimation(rf, rt)
+                    haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+            }
+            lessonStep++
+            lessonBusy = false
+            if (lessonStep >= cur.steps.size || game.finished) {
+                lessonDone = true
+                lessonLine = cur.outro
+                markLessonDone(lessonIndex)
+            }
+            invalidate()
+        }, 560L)
         invalidate()
     }
 
@@ -740,6 +929,10 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun applyMove(from: Int, to: Int) {
+        if (lesson != null) {
+            applyLessonMove(from, to)
+            return
+        }
         if (!game.play(from, to)) return
         selected = -1
         targets = IntArray(0)
@@ -999,12 +1192,14 @@ class GameView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         paint.alpha = 255
         drawBackground(canvas)
-        if (screen == Screen.MENU) {
-            drawMenu(canvas)
-        } else {
-            drawGame(canvas)
+        when (screen) {
+            Screen.MENU -> drawMenu(canvas)
+            Screen.LESSONS -> drawLessons(canvas)
+            Screen.GAME -> drawGame(canvas)
         }
-        if (animating || thinking || (game.inCheck && (!game.finished || game.reviewing))) {
+        if (animating || thinking || (game.inCheck && (!game.finished || game.reviewing)) ||
+            (lesson != null && lessonLineWrong && SystemClock.uptimeMillis() < lessonLineWrongUntil)
+        ) {
             postInvalidateOnAnimation()
         }
     }
@@ -1085,15 +1280,19 @@ class GameView(context: Context) : View(context) {
         val btnW = min(w - dp(64f), dp(300f))
         val btnH = dp(56f)
         val left = centerX - btnW / 2f
-        y += dp(62f)
+        y += dp(54f)
 
         menuAiRect.set(left, y, left + btnW, y + btnH)
         drawMenuButton(canvas, menuAiRect, "人机对战", "与电脑对弈", filled = true)
-        y += btnH + dp(14f)
+        y += btnH + dp(12f)
 
         menuPvpRect.set(left, y, left + btnW, y + btnH)
         drawMenuButton(canvas, menuPvpRect, "双人对弈", pvpMenuSubtitle(), filled = false)
-        y += btnH + dp(34f)
+        y += btnH + dp(12f)
+
+        menuLessonRect.set(left, y, left + btnW, y + btnH)
+        drawMenuButton(canvas, menuLessonRect, "教学课程", lessonMenuSubtitle(), filled = false)
+        y += btnH + dp(28f)
 
         // 难度：分段控件
         textPaint.textSize = dp(11f)
@@ -1164,6 +1363,17 @@ class GameView(context: Context) : View(context) {
     /** 双人按钮的副标题：有存档就提示续局。开局设置不记住，所以这里不再显示上一局的选项 */
     private fun pvpMenuSubtitle(): String =
         if (hasPvpSave) "继续上次对局 · $pvpSavePly 步" else "同屏轮流走子"
+
+    /** 教学按钮的副标题：显示已通关数，全部走完就提示复习 */
+    private fun lessonMenuSubtitle(): String {
+        val total = Lessons.all.size
+        val done = Lessons.all.indices.count { lessonMask and (1 shl it) != 0 }
+        return when {
+            done == 0 -> "$total 个小课 · 先学不丢子"
+            done >= total -> "$total 课全过 · 可以复习"
+            else -> "已过 $done / $total 课 · 继续"
+        }
+    }
 
     // ============================================================
     // 开局设置卡片（人机 / 双人共用）
@@ -1430,7 +1640,11 @@ class GameView(context: Context) : View(context) {
         drawCapturedRows(canvas)
         drawLogPanel(canvas)
         drawBottomBar(canvas)
-        if (game.finished && !game.reviewing && SystemClock.uptimeMillis() - finishedAt > 380) {
+        if (lesson != null && lessonDone) {
+            drawLessonDone(canvas)
+        } else if (lesson == null && game.finished && !game.reviewing &&
+            SystemClock.uptimeMillis() - finishedAt > 380
+        ) {
             drawResult(canvas)
         } else if (confirmExit) {
             drawConfirm(canvas)
@@ -1441,6 +1655,34 @@ class GameView(context: Context) : View(context) {
         val w = width.toFloat()
         val barTop = topInset + dp(12f)
         val barH = dp(36f)
+
+        if (lesson != null) {
+            // 教学课：左边回课程列表，右边只有「重来」，中间是课名
+            backRect.set(dp(12f), barTop, dp(12f) + dp(56f), barTop + barH)
+            drawPill(canvas, backRect, "‹ 课程", true)
+            restartRect.set(w - dp(12f) - dp(56f), barTop, w - dp(12f), barTop + barH)
+            drawPill(canvas, restartRect, "重来", true)
+            undoRect.setEmpty()
+            hintRect.setEmpty()
+            logToggleRect.setEmpty()
+            reviewPrevRect.setEmpty()
+            reviewNextRect.setEmpty()
+            settleRect.setEmpty()
+
+            val l = lesson!!
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = C_GOLD
+            textPaint.typeface = SANS_MEDIUM
+            textPaint.textSize = dp(14f)
+            val fm = textPaint.fontMetrics
+            val titleCx = (backRect.right + restartRect.left) / 2f
+            canvas.drawText(
+                "教学 · ${l.title}", titleCx,
+                barTop + barH / 2f - (fm.ascent + fm.descent) / 2f, textPaint
+            )
+            textPaint.typeface = SANS
+            return
+        }
 
         if (game.reviewing) {
             backRect.set(dp(12f), barTop, dp(12f) + dp(56f), barTop + barH)
@@ -1939,6 +2181,11 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun drawLogPanel(canvas: Canvas) {
+        if (lesson != null) {
+            // 完成卡片上已经写了结束语，底下就不再重复一遍
+            if (!lessonDone) drawLessonPanel(canvas)
+            return
+        }
         if (mode == Mode.PVP) {
             drawLogOverlay(canvas)
         } else {
@@ -2076,6 +2323,269 @@ class GameView(context: Context) : View(context) {
         }
     }
 
+    // ============================================================
+    // 教学：课程列表 / 信息面板 / 完成卡片
+    // ============================================================
+
+    private fun drawLessons(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val centerX = w / 2f
+
+        backRect.set(dp(12f), topInset + dp(12f), dp(12f) + dp(56f), topInset + dp(12f) + dp(36f))
+        drawPill(canvas, backRect, "‹ 菜单", true)
+
+        titlePaint.textAlign = Paint.Align.CENTER
+        titlePaint.textSize = dp(26f)
+        titlePaint.color = C_GOLD
+        titlePaint.letterSpacing = 0.10f
+        canvas.drawText("教学课程", centerX, topInset + dp(46f), titlePaint)
+        titlePaint.letterSpacing = 0f
+
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = dp(11.5f)
+        textPaint.color = C_TEXT_DIM
+        canvas.drawText("照着走一遍，先把最容易吃亏的几处补上", centerX, topInset + dp(70f), textPaint)
+
+        val cardW = min(w - dp(44f), dp(342f))
+        val left = (w - cardW) / 2f
+        var top = topInset + dp(98f)
+        val cardH = dp(70f)
+        val gap = dp(11f)
+
+        for (i in Lessons.all.indices) {
+            val l = Lessons.all[i]
+            val r = lessonRects[i]
+            r.set(left, top, left + cardW, top + cardH)
+            val done = lessonMask and (1 shl i) != 0
+
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+            paint.color = if (done) 0x1CE2BE79 else 0x10FFFFFF
+            canvas.drawRoundRect(r, dp(16f), dp(16f), paint)
+            linePaint.color = if (done) 0x66E2BE79 else 0x33E2BE79
+            linePaint.strokeWidth = dp(1f)
+            canvas.drawRoundRect(r, dp(16f), dp(16f), linePaint)
+
+            // 左边的序号 / 对勾
+            val icx = left + dp(34f)
+            val icy = top + cardH / 2f
+            if (done) {
+                paint.color = C_GOLD
+                canvas.drawCircle(icx, icy, dp(15f), paint)
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.typeface = SANS_MEDIUM
+                textPaint.textSize = dp(15f)
+                textPaint.color = 0xFF2A1E14.toInt()
+                val fm = textPaint.fontMetrics
+                canvas.drawText("✓", icx, icy - (fm.ascent + fm.descent) / 2f, textPaint)
+                textPaint.typeface = SANS
+            } else {
+                linePaint.color = 0x55E2BE79
+                linePaint.strokeWidth = dp(1.2f)
+                canvas.drawCircle(icx, icy, dp(14f), linePaint)
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.typeface = SANS_MEDIUM
+                textPaint.textSize = dp(13f)
+                textPaint.color = C_GOLD
+                val fm = textPaint.fontMetrics
+                canvas.drawText("${i + 1}", icx, icy - (fm.ascent + fm.descent) / 2f, textPaint)
+                textPaint.typeface = SANS
+            }
+
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.typeface = SANS_MEDIUM
+            textPaint.textSize = dp(16f)
+            textPaint.color = 0xFFEDE0CC.toInt()
+            canvas.drawText(l.title, left + dp(60f), top + dp(31f), textPaint)
+
+            textPaint.typeface = SANS
+            textPaint.textSize = dp(11f)
+            textPaint.color = 0x99B7A489.toInt()
+            canvas.drawText(l.subtitle, left + dp(60f), top + dp(52f), textPaint)
+
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = dp(12f)
+            textPaint.color = if (done) C_GOLD else 0x77E2BE79
+            canvas.drawText(
+                if (done) "已过" else "›",
+                left + cardW - dp(18f), top + cardH / 2f + dp(4f), textPaint
+            )
+
+            top += cardH + gap
+        }
+
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = dp(11f)
+        textPaint.color = 0x66B7A489
+        canvas.drawText(
+            "每课 1~3 步，走对了自动讲评；走错只提醒，不扣分",
+            centerX, h - bottomInset - dp(26f), textPaint
+        )
+
+        val ver = versionLabel
+        if (ver.isNotEmpty()) {
+            textPaint.textSize = dp(9f)
+            textPaint.color = 0x4DB7A489
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(ver, w - dp(18f), h - bottomInset - dp(10f), textPaint)
+            textPaint.textAlign = Paint.Align.CENTER
+        }
+    }
+
+    /** 教学课的信息面板：顶上是进度，下面是这一课的开场 / 讲评 / 走错提醒 */
+    private fun drawLessonPanel(canvas: Canvas) {
+        val l = lesson ?: return
+        val left = dp(16f)
+        val right = width.toFloat() - dp(16f)
+        val top = logTop
+        val bottom = logBottom
+        if (bottom - top < dp(46f)) return
+
+        val now = SystemClock.uptimeMillis()
+        val wrongFlash = lessonLineWrong && now < lessonLineWrongUntil
+
+        tmpRect.set(left, top, right, bottom)
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
+        paint.color = 0x14FFFFFF
+        canvas.drawRoundRect(tmpRect, dp(16f), dp(16f), paint)
+        linePaint.color = if (wrongFlash) 0x88D96A5A.toInt() else 0x22E2BE79
+        linePaint.strokeWidth = dp(1f)
+        canvas.drawRoundRect(tmpRect, dp(16f), dp(16f), linePaint)
+
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.typeface = SANS_MEDIUM
+        textPaint.textSize = dp(12.5f)
+        textPaint.color = C_GOLD
+        textPaint.letterSpacing = 0f
+        val headerY = top + dp(24f)
+        canvas.drawText("第 ${lessonIndex + 1} 课 · ${l.title}", left + dp(16f), headerY, textPaint)
+        textPaint.typeface = SANS
+
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = dp(11f)
+        textPaint.color = 0x88B7A489.toInt()
+        val prog = if (lessonDone) "这一课已完成"
+        else "第 ${min(lessonStep + 1, l.steps.size)} / ${l.steps.size} 步"
+        canvas.drawText(prog, right - dp(16f), headerY, textPaint)
+
+        linePaint.color = 0x1AE2BE79
+        linePaint.strokeWidth = dp(0.8f)
+        canvas.drawLine(left + dp(16f), top + dp(36f), right - dp(16f), top + dp(36f), linePaint)
+
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = dp(14.5f)
+        textPaint.color = if (wrongFlash) 0xFFE8A08F.toInt() else 0xFFE8DCC8.toInt()
+        val bodyLeft = left + dp(16f)
+        val lines = wrapText(lessonLine, textPaint, right - dp(16f) - bodyLeft)
+        val lineH = dp(23f)
+        val bodyTop = top + dp(36f)
+        val bodyBottom = bottom - dp(12f)
+        val textH = lines.size * lineH
+        var by = bodyTop + ((bodyBottom - bodyTop - textH) / 2f).coerceAtLeast(0f) + dp(15f)
+        val maxLines = ((bodyBottom - by) / lineH).toInt().coerceAtLeast(0)
+        for (i in 0 until min(lines.size, maxLines)) {
+            canvas.drawText(lines[i], bodyLeft, by, textPaint)
+            by += lineH
+        }
+        if (lines.size > maxLines && maxLines > 0) {
+            // 放不下时末行加省略号，别硬挤出卡片
+            canvas.drawText("…", bodyLeft, by, textPaint)
+        }
+    }
+
+    /** 这些标点不放到行首（中文排版习惯） */
+    private val CLOSING_PUNCT = "，。、；：！？）】》」』”’…"
+
+    /** 按字符折行（中文没有空格，按字宽累加即可） */
+    private fun wrapText(text: String, p: Paint, maxWidth: Float): List<String> {
+        if (text.isEmpty() || maxWidth <= 0f) return emptyList()
+        val out = ArrayList<String>()
+        val line = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            line.append(ch)
+            if (line.length > 1 && p.measureText(line.toString()) > maxWidth) {
+                if (CLOSING_PUNCT.indexOf(ch) >= 0) {
+                    // 标点不单独掉到下一行：宁可这一行挤一点
+                    out.add(line.toString())
+                    line.setLength(0)
+                    i++
+                    continue
+                }
+                line.setLength(line.length - 1)
+                out.add(line.toString())
+                line.setLength(0)
+                continue
+            }
+            i++
+        }
+        if (line.isNotEmpty()) out.add(line.toString())
+        return out
+    }
+
+    /** 这一课走完的卡片：一句总结 + 再练一次 / 下一课 / 回课程列表 */
+    private fun drawLessonDone(canvas: Canvas) {
+        val l = lesson ?: return
+        val w = width.toFloat()
+        val h = height.toFloat()
+
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
+        paint.color = 0xB3000000.toInt()
+        canvas.drawRect(0f, 0f, w, h, paint)
+
+        val cardW = min(w - dp(56f), dp(330f))
+        val cardH = dp(252f)
+        val left = (w - cardW) / 2f
+        val top = (h - cardH) / 2f
+        tmpRect.set(left, top, left + cardW, top + cardH)
+        paint.color = 0xF22B1F15.toInt()
+        canvas.drawRoundRect(tmpRect, dp(24f), dp(24f), paint)
+        linePaint.color = 0x66E2BE79
+        linePaint.strokeWidth = dp(1.2f)
+        canvas.drawRoundRect(tmpRect, dp(24f), dp(24f), linePaint)
+
+        titlePaint.textAlign = Paint.Align.CENTER
+        titlePaint.textSize = dp(26f)
+        titlePaint.color = C_GOLD
+        canvas.drawText("这一课过了", w / 2f, top + dp(54f), titlePaint)
+
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = dp(11.5f)
+        textPaint.color = 0x88B7A489.toInt()
+        canvas.drawText("第 ${lessonIndex + 1} 课 · ${l.title}", w / 2f, top + dp(80f), textPaint)
+
+        textPaint.textSize = dp(13f)
+        textPaint.color = 0xFFE8DCC8.toInt()
+        val pad = dp(24f)
+        val lines = wrapText(l.outro, textPaint, cardW - pad * 2)
+        var ty = top + dp(114f)
+        val lineH = dp(21f)
+        for (i in 0 until min(lines.size, 4)) {
+            canvas.drawText(lines[i], w / 2f, ty, textPaint)
+            ty += lineH
+        }
+
+        val btnH = dp(44f)
+        val gap = dp(9f)
+        val sidePad = dp(20f)
+        val by = top + cardH - dp(22f) - btnH
+        val btnW = (cardW - sidePad * 2 - gap * 2) / 3f
+        lessonAgainRect.set(left + sidePad, by, left + sidePad + btnW, by + btnH)
+        lessonNextRect.set(lessonAgainRect.right + gap, by, lessonAgainRect.right + gap + btnW, by + btnH)
+        lessonBackRect.set(lessonNextRect.right + gap, by, lessonNextRect.right + gap + btnW, by + btnH)
+
+        val hasNext = lessonIndex + 1 < Lessons.all.size
+        drawDialogButton(canvas, lessonAgainRect, "再练一次", false, btnH)
+        drawDialogButton(canvas, lessonNextRect, if (hasNext) "下一课" else "已通关", hasNext, btnH)
+        drawDialogButton(canvas, lessonBackRect, "课程列表", false, btnH)
+        textPaint.typeface = SANS
+        textPaint.textAlign = Paint.Align.CENTER
+    }
+
     private fun drawBottomBar(canvas: Canvas) {
         val w = width.toFloat()
         val y = height - bottomInset - bottomBarH / 2f
@@ -2088,6 +2598,12 @@ class GameView(context: Context) : View(context) {
                 "复盘 · 开局" to C_GOLD
             } else {
                 "第 ${game.reviewPly} 步 · ${game.moveAt(game.reviewPly - 1)}" to C_GOLD
+            }
+            lesson != null -> when {
+                lessonDone -> "这一课完成" to C_GOLD
+                lessonBusy -> "…" to C_GOLD
+                lessonLineWrong && now < lessonLineWrongUntil -> "这步不对，再想想" to 0xFFD96A5A.toInt()
+                else -> "轮到你走棋" to C_GOLD
             }
             showNotice -> notice to C_HINT_TEXT
             game.finished -> when (game.winner) {
@@ -2325,5 +2841,7 @@ class GameView(context: Context) : View(context) {
         const val SAVE_PREFIX = "v1:"
         /** 存档里的让子（开局被拿掉的格子） */
         const val SAVE_REMOVED_KEY = "pvp_save_removed"
+        /** 教学课的通关位图（第 i 位 = 第 i 课过了） */
+        const val LESSON_MASK_KEY = "lesson_mask"
     }
 }

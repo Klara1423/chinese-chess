@@ -94,6 +94,29 @@ class Game {
         reviewPly = -1
     }
 
+    /** 装载教学课的手摆局面：清空历史，让「重来」直接从这一课的开局重放 */
+    fun loadPosition(cellsIn: IntArray, side: Int = Side.RED) {
+        initialRemoved = IntArray(0)
+        initialRemovedCodes = IntArray(0)
+        if (cellsIn.all { it == 0 }) {
+            board.reset()
+        } else {
+            board.load(cellsIn, side)
+        }
+        history.clear()
+        hashes.clear()
+        notations.clear()
+        hashes.add(board.hash)
+        lastMove = -1
+        lastMovedPiece = 0
+        finished = false
+        winner = -1
+        endReason = 0
+        quietPlies = 0
+        reviewPly = -1
+        updateStatus()
+    }
+
     /** 该格子上的棋子是否可以由当前行棋方操作 */
     fun isOwnPiece(sq: Int): Boolean {
         val p = board.cells[sq]
